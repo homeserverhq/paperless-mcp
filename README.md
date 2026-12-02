@@ -2,7 +2,7 @@
 
 This repository contains a Model Context Protocol (MCP) server that acts
 as a secure, multi-tenant proxy between an AI Assistant and the
-Paperless backend API. It exposes **78 MCP tools** covering **14 resource domains** with full CRUD, search, URL generation, bulk editing, and system operations.
+Paperless backend API. It exposes **80 MCP tools** covering **14 resource domains** with full CRUD, search, URL generation, bulk editing, and system operations.
 
 ## ✨ Features
 
@@ -12,7 +12,7 @@ Paperless backend API. It exposes **78 MCP tools** covering **14 resource domain
 - **👥 Multi-Tenancy** — Uses Python `contextvars` to maintain thread-safe
   user identity isolation, ensuring all AI-driven actions are scoped to
   the authenticated user's permissions.
-- **📊 Full Paperless Coverage** — 78 tools mapped to Paperless
+- **📊 Full Paperless Coverage** — 80 tools mapped to Paperless
   API endpoints across 14 resource domains.
 - **⚡ TOON Optimization** — Bulk list responses are automatically compressed
   using TOON (Token-Optimized Object Notation) to reduce token consumption
@@ -72,11 +72,13 @@ The MCP server serves at `http://paperless-mcp:80/mcp` (Streamable HTTP).
 
 ## 🛠️ API Tool Mapping
 
-The server implements 78 MCP tools organized into the following categories:
+The server implements 80 MCP tools organized into the following categories:
 
-### 📄 Documents (Core) (12 tools)
+### 📄 Documents (Core) (14 tools)
 - `list_all_documents` — List all documents
-- `upload_document` — Upload a new text document and wait until it is consumed
+- `find_documents` — Find documents by tags, correspondent, type, storage path, owner, title, filename, or created date
+- `upload_document` — Upload a new text document (processing continues asynchronously)
+- `upload_document_from_url` — Download a PDF from a URL and upload it (processing continues asynchronously)
 - `get_document` — Get a single document by ID
 - `get_document_content` — Get the full textual content of a document (the only tool that returns `content`; returns the entire OCR text)
 - `update_document` — Update a document's metadata

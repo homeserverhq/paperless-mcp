@@ -2,7 +2,7 @@ import json
 import os
 import sys
 from contextvars import ContextVar
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from fastmcp import FastMCP, Context
 from mcp.types import ToolAnnotations
@@ -371,6 +371,62 @@ async def list_all_documents(
         include_all_fields=include_all_fields if ALLOW_ALL_AGGREGATE else False,
         page=page,
         page_size=page_size,
+    )
+    return {"documents": json_to_toon(data)}
+
+
+@mcp.tool(tags={"primary", "paperless"}, annotations=ToolAnnotations(title="Find Documents", readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False))
+async def find_documents(
+    tags: Optional[list[str]] = None,
+    tag_match: Literal["all", "any"] = "all",
+    exclude_tags: Optional[list[str]] = None,
+    correspondent: Optional[str] = None,
+    document_type: Optional[str] = None,
+    storage_path: Optional[str] = None,
+    owner: Optional[str] = None,
+    title: Optional[str] = None,
+    filename: Optional[str] = None,
+    created_after: Optional[str] = None,
+    created_before: Optional[str] = None,
+    page: int = 1,
+    page_size: int = 500,
+    include_all_fields: bool = False,
+    ctx: Context = None
+) -> dict[str, Any]:
+    """Find documents by explicit attributes. All supplied filters are AND-combined.
+
+    Args:
+        tags: Tag names or numeric tag IDs. By default a document must have all of them.
+        tag_match: "all" (document must have every tag) or "any" (at least one).
+        exclude_tags: Tag names or numeric tag IDs a document must not have.
+        correspondent: Correspondent name (partial match) or numeric ID.
+        document_type: Document type name (partial match) or numeric ID.
+        storage_path: Storage path name (partial match) or numeric ID.
+        owner: Owner username, or numeric user ID.
+        title: Title substring (case-insensitive).
+        filename: Original filename substring (case-insensitive).
+        created_after: Document date on or after. Format: YYYY-MM-DD.
+        created_before: Document date on or before. Format: YYYY-MM-DD.
+        page: Page number for paginated results.
+        page_size: Number of results per page.
+        include_all_fields: Default False (common fields only). Set True for all fields.
+    """
+    data = await get_client().find_documents(
+        get_user_token(),
+        tags=tags,
+        tag_match=tag_match,
+        exclude_tags=exclude_tags,
+        correspondent=correspondent,
+        document_type=document_type,
+        storage_path=storage_path,
+        owner=owner,
+        title=title,
+        filename=filename,
+        created_after=created_after,
+        created_before=created_before,
+        page=page,
+        page_size=page_size,
+        include_all_fields=include_all_fields if ALLOW_ALL_AGGREGATE else False,
     )
     return {"documents": json_to_toon(data)}
 

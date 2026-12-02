@@ -281,6 +281,77 @@ def get_create_status(label: str) -> bool:
 # Prep Phase: Create Disposable Test Document
 # =============================================================================
 
+async def find_document_id(session: MCPSession, title: str) -> int | None:
+    """Return the ID of a document with the exact title, or None if it isn't visible yet."""
+    result = await session.call_tool("find_documents", {"title": title})
+    if is_error(result):
+        return None
+    for item in get_list_items(extract_content(result)):
+        if isinstance(item, dict) and item.get("title") == title:
+            return int(item["id"])
+    return None
+
+
+async def wait_for_document(session: MCPSession, title: str, timeout: int = 300) -> int:
+    """Poll the MCP server until a document with the exact title exists, then return its ID."""
+    deadline = time.monotonic() + timeout
+    last_error = "document not found"
+    while time.monotonic() < deadline:
+        result = await session.call_tool("find_documents", {"title": title})
+        err = is_error(result)
+        if err:
+            last_error = err
+        else:
+            for item in get_list_items(extract_content(result)):
+                if isinstance(item, dict) and item.get("title") == title:
+                    return int(item["id"])
+        await asyncio.sleep(1)
+    raise RuntimeError(
+        f"Uploaded document {title!r} was not created within {timeout}s: {last_error}"
+    )
+
+
+async def wait_for_task(
+    session: MCPSession,
+    task_type: str,
+    after_id: int = 0,
+    timeout: int = 120,
+) -> list[dict]:
+    """Poll the task list until matching tasks exist and have left the active states."""
+    deadline = time.monotonic() + timeout
+    matching: list[dict] = []
+    while time.monotonic() < deadline:
+        result = await session.call_tool("list_all_tasks", {"page_size": 500})
+        if not is_error(result):
+            matching = [
+                t for t in get_list_items(extract_content(result))
+                if isinstance(t, dict)
+                and t.get("task_type") == task_type
+                and int(t.get("id", 0)) > after_id
+            ]
+            if matching and all(
+                str(t.get("status", "")).upper() in ("SUCCESS", "FAILURE", "REVOKED")
+                for t in matching
+            ):
+                return matching
+        await asyncio.sleep(1)
+    return matching
+
+
+def parse_task_datetime(value: Any) -> datetime | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def task_created_after(task: dict, cutoff: datetime) -> bool:
+    created = parse_task_datetime(task.get("date_created"))
+    return created is not None and created >= cutoff
+
+
 async def prep_create_test_document(session: MCPSession) -> int:
     """Upload a disposable test document through the MCP server and return its ID."""
     run_suffix = f"{int(time.time())}-{os.getpid()}"
@@ -291,9 +362,20 @@ async def prep_create_test_document(session: MCPSession) -> int:
     if err:
         raise RuntimeError(f"upload_document failed: {err}")
     data = extract_content(result)
-    if isinstance(data, dict) and data.get("id"):
-        return int(data["id"])
-    raise RuntimeError(f"upload_document returned no document id: {data}")
+    if not (isinstance(data, dict) and data.get("task_id")):
+        raise RuntimeError(f"upload_document did not return a task_id: {data}")
+    try:
+        return await wait_for_document(session, title)
+    except Exception:
+        # If consumption outran the wait, make one last effort to move the document
+        # to trash instead of leaving it active.
+        for _ in range(3):
+            doc_id = await find_document_id(session, title)
+            if doc_id:
+                await session.call_tool("delete_document", {"id": doc_id})
+                break
+            await asyncio.sleep(2)
+        raise
 
 
 # =============================================================================
@@ -387,6 +469,7 @@ def resolve_mail_rule_params(state: dict) -> dict[str, Any]:
 
 async def main():
     state: dict[str, Any] = {}
+    run_started = datetime.now(timezone.utc)
 
     print(f"# Test Report — Paperless MCP Server")
     print(f"\n**Date**: {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime())}")
@@ -715,6 +798,107 @@ async def main():
 
         doc_id = state.get("doc_id", 0)
 
+        # ==================================================================
+        # Find Documents (attribute filters)
+        # ==================================================================
+        def _found_doc_ids(payload: Any) -> list[int]:
+            return [
+                int(item.get("id", 0))
+                for item in get_list_items(payload)
+                if isinstance(item, dict)
+            ]
+
+        async def _created_window() -> tuple[str, str]:
+            """Window around the document's current created date.
+
+            paperless-AI can rewrite `created` mid-run, so derive the window from
+            the document itself instead of assuming today's date.
+            """
+            result = await session.call_tool(
+                "get_document", {"id": doc_id, "include_all_fields": True})
+            created = None
+            if not is_error(result):
+                data = extract_content(result)
+                if isinstance(data, dict):
+                    created = str(data.get("created") or "")[:10] or None
+            try:
+                base = datetime.strptime(created, "%Y-%m-%d")
+            except (TypeError, ValueError):
+                base = datetime.now(timezone.utc)
+            return (
+                (base - timedelta(days=1)).strftime("%Y-%m-%d"),
+                (base + timedelta(days=1)).strftime("%Y-%m-%d"),
+            )
+
+        def _check_found(label: str, doc_ids: list[int], expected: bool) -> None:
+            actual = doc_id in doc_ids
+            entry: dict[str, Any] = {
+                "label": label, "tool": "",
+                "status": "PASSED" if actual == expected else "FAILED",
+            }
+            if actual != expected:
+                entry["reason"] = (
+                    f"document {doc_id} "
+                    f"{'absent from' if expected else 'present in'} results"
+                )
+            results.append(entry)
+            log(f"  {'PASS' if actual == expected else 'FAIL'} {label}")
+
+        await run(session, "T59b find_documents (title)", "find_documents",
+                  {"title": "opencode-test-"})
+        find_title_data = results[-1].get("data", {})
+        assert_content("T59b find_documents (title)", find_title_data, ["documents"])
+        assert_no_content("T59b find_documents (title)", find_title_data)
+        _check_found("T59b find_documents (title match)",
+                     _found_doc_ids(find_title_data), expected=True)
+
+        created_after, created_before = await _created_window()
+        find_range_data: Any = {}
+        for attempt in range(3):
+            await run(session, "T59c find_documents (created range)", "find_documents",
+                      {"title": "opencode-test-", "created_after": created_after,
+                       "created_before": created_before})
+            find_range_data = results[-1].get("data", {})
+            if results[-1].get("status") != "PASSED":
+                break
+            if doc_id in _found_doc_ids(find_range_data):
+                break
+            if attempt < 2:
+                # The document's date may have been rewritten; retry around the new one.
+                results.pop()
+                created_after, created_before = await _created_window()
+                await asyncio.sleep(1)
+        assert_content("T59c find_documents (created range)", find_range_data, ["documents"])
+        _check_found("T59c find_documents (created range match)",
+                     _found_doc_ids(find_range_data), expected=True)
+
+        await run(session, "T59d create_find_tag", "create_tag",
+                  {"name": f"t{rid}-FindTag"})
+        store_on_pass("T59d create_find_tag", None, state, "find_tag")
+        find_tag_id = pick_id(state, "find_tag")
+        find_tag_name = (state.get("find_tag") or {}).get("name", f"t{rid}-FindTag")
+        assert_id_valid("T59d create_find_tag", state.get("find_tag", {}))
+
+        await run(session, "T59e tag_document_for_find", "update_document",
+                  {"id": doc_id, "tags": [find_tag_id]})
+
+        await run(session, "T59f find_documents (tag by name)", "find_documents",
+                  {"tags": [find_tag_name]})
+        find_tag_data = results[-1].get("data", {})
+        assert_content("T59f find_documents (tag by name)", find_tag_data, ["documents"])
+        _check_found("T59f find_documents (tag by name match)",
+                     _found_doc_ids(find_tag_data), expected=True)
+
+        await run(session, "T59g find_documents (exclude tag)", "find_documents",
+                  {"title": "opencode-test-", "exclude_tags": [find_tag_name]})
+        find_exclude_data = results[-1].get("data", {})
+        assert_content("T59g find_documents (exclude tag)", find_exclude_data, ["documents"])
+        _check_found("T59g find_documents (exclude tag match)",
+                     _found_doc_ids(find_exclude_data), expected=False)
+
+        await run(session, "T59h cleanup_find_tag", "delete_tag",
+                  {"id": find_tag_id})
+
         await run(session, "T60 get_document", "get_document",
                   {"id": doc_id})
         data = results[-1].get("data", {})
@@ -782,8 +966,23 @@ async def main():
                   {"documents": [doc_id], "method": "set_correspondent",
                    "parameters": {"correspondent": None}})
 
+        latest_task_result = await session.call_tool("list_all_tasks", {"page_size": 1})
+        latest_task_id = max(
+            (
+                int(t.get("id", 0))
+                for t in get_list_items(extract_content(latest_task_result))
+                if isinstance(t, dict)
+            ),
+            default=0,
+        )
         await run(session, "T72 reprocess_documents", "reprocess_documents",
                   {"documents": [doc_id]})
+        reprocess_tasks = await wait_for_task(session, "reprocess_document", latest_task_id)
+        if reprocess_tasks:
+            log(f"  Reprocess task(s) finished: "
+                f"{[t.get('status') for t in reprocess_tasks]}")
+        else:
+            log("  WARN T72 reprocess: task did not finish within the timeout")
 
         await run(session, "T73 create_temp_custom_field", "create_custom_field",
                   {"name": f"t{rid}-AssignField", "data_type": "string"})
@@ -851,8 +1050,25 @@ async def main():
 
         await run(session, "T87 list_active_tasks", "list_active_tasks")
 
-        await run(session, "T88 acknowledge_tasks", "acknowledge_tasks",
-                  {"all_tasks": True})
+        tasks_result = await session.call_tool("list_all_tasks", {"page_size": 500})
+        run_task_ids = [
+            int(t["id"])
+            for t in get_list_items(extract_content(tasks_result))
+            if isinstance(t, dict)
+            and t.get("id")
+            and t.get("task_type") in ("consume_file", "bulk_update", "reprocess_document")
+            and task_created_after(t, run_started)
+        ]
+        if run_task_ids:
+            await run(session, "T88 acknowledge_tasks", "acknowledge_tasks",
+                      {"tasks": run_task_ids})
+        else:
+            results.append({
+                "label": "T88 acknowledge_tasks", "tool": "acknowledge_tasks",
+                "status": "PASSED",
+                "data": {"skipped": True, "reason": "no run-created tasks found"},
+            })
+            log("  PASS T88 acknowledge_tasks: skipped (no run-created tasks found)")
 
         tasks_list = get_list_items(state.get("all_tasks", {}))
         task_id = tasks_list[0]["id"] if tasks_list else 0
@@ -887,39 +1103,57 @@ async def main():
             log(f"  FAIL T91 search_documents: marker upload failed: {up_err}")
         else:
             up_data = extract_content(up_result)
-            search_doc_id = up_data.get("id") if isinstance(up_data, dict) else None
-            if not search_doc_id:
-                results.append({
-                    "label": "T91 search_documents", "tool": "upload_document",
-                    "status": "FAILED", "reason": f"search marker upload returned no id: {up_data}"
-                })
-                log(f"  FAIL T91 search_documents: marker upload returned no id")
-            else:
-                await run(session, "T91 search_documents", "search_documents",
-                          {"query": search_term})
-                data = results[-1].get("data", {})
-                assert_content("T91 search_documents", data, ["results"])
-                assert_no_content("T91 search_documents", data)
-                items = get_list_items(data)
-                matched = next(
-                    (i for i in items if isinstance(i, dict) and i.get("id") == search_doc_id),
-                    None,
-                )
-                if matched and "documentUrl" in matched:
+            task_id = up_data.get("task_id") if isinstance(up_data, dict) else None
+            marker_title = f"search-marker {search_term}"
+            search_doc_id = None
+            try:
+                if task_id:
+                    try:
+                        search_doc_id = await wait_for_document(session, marker_title)
+                    except Exception as e:
+                        up_data = {"task_id": task_id, "error": str(e)}
+                if not search_doc_id:
                     results.append({
-                        "label": "T91 search_documents (url)", "tool": "", "status": "PASSED",
-                        "data": {"assertion": "documentUrl present on search result",
-                                 "documentUrl": matched["documentUrl"]},
+                        "label": "T91 search_documents", "tool": "upload_document",
+                        "status": "FAILED",
+                        "reason": f"search marker upload could not be resolved to a document: {up_data}"
                     })
-                    log("  PASS T91 search_documents (url): documentUrl present")
+                    log(f"  FAIL T91 search_documents: marker upload not resolvable to a document")
                 else:
-                    results.append({
-                        "label": "T91 search_documents (url)", "tool": "", "status": "FAILED",
-                        "reason": f"Search did not return marker doc with documentUrl. "
-                                  f"Got: {str(data)[:300]}",
-                    })
-                    log("  FAIL T91 search_documents (url): missing documentUrl on marker doc")
-                await session.call_tool("delete_document", {"id": search_doc_id})
+                    await run(session, "T91 search_documents", "search_documents",
+                              {"query": search_term})
+                    data = results[-1].get("data", {})
+                    assert_content("T91 search_documents", data, ["results"])
+                    assert_no_content("T91 search_documents", data)
+                    items = get_list_items(data)
+                    matched = next(
+                        (i for i in items if isinstance(i, dict) and i.get("id") == search_doc_id),
+                        None,
+                    )
+                    if matched and "documentUrl" in matched:
+                        results.append({
+                            "label": "T91 search_documents (url)", "tool": "", "status": "PASSED",
+                            "data": {"assertion": "documentUrl present on search result",
+                                     "documentUrl": matched["documentUrl"]},
+                        })
+                        log("  PASS T91 search_documents (url): documentUrl present")
+                    else:
+                        results.append({
+                            "label": "T91 search_documents (url)", "tool": "", "status": "FAILED",
+                            "reason": f"Search did not return marker doc with documentUrl. "
+                                      f"Got: {str(data)[:300]}",
+                        })
+                        log("  FAIL T91 search_documents (url): missing documentUrl on marker doc")
+            finally:
+                # Never strand the marker document, even when the wait above expired.
+                if not search_doc_id:
+                    for _ in range(3):
+                        search_doc_id = await find_document_id(session, marker_title)
+                        if search_doc_id:
+                            break
+                        await asyncio.sleep(2)
+                if search_doc_id:
+                    await session.call_tool("delete_document", {"id": search_doc_id})
 
         await run(session, "T92 search_autocomplete", "search_autocomplete",
                   {"term": "test"})

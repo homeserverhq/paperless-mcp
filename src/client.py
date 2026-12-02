@@ -30,7 +30,7 @@ COMMON_FIELDS: dict[str, str] = {
     "Workflows": "id,name,order,enabled",
     "MailAccounts": "id,name,username,imap_server,imap_port,is_active",
     "MailRules": "id,name,account,action,folder,order",
-    "Tasks": "id,task_id,task_file_name,date_created,type,status",
+    "Tasks": "id,task_id,status,task_type,trigger_source,date_created,date_done,related_document_ids,acknowledged",
     "ShareLinks": "id,slug,document,created,expiration,file_version",
 }
 
@@ -189,6 +189,93 @@ class PaperlessClient:
         data = await self.get("/api/documents/", api_key, params=params)
         return self._process(data, "document", include_all_fields, self.public_url)
 
+    async def _resolve_tag_ids(self, tags: list[str], api_key: Optional[str] = None) -> list[int]:
+        ids: list[int] = []
+        for tag in tags:
+            token = str(tag).strip()
+            if token.isdigit():
+                ids.append(int(token))
+                continue
+            data = await self.get(
+                "/api/tags/",
+                api_key,
+                params={"name__iexact": token, "fields": "id,name", "page_size": 1},
+            )
+            results = data.get("results", []) if isinstance(data, dict) else data
+            if not results:
+                raise ValueError(
+                    f"Tag not found: {token!r}. Use list_all_tags to look up valid tags."
+                )
+            ids.append(results[0]["id"])
+        return ids
+
+    async def _resolve_user_id(self, username: str, api_key: Optional[str] = None) -> int:
+        token = str(username).strip().lstrip("@")
+        if token.isdigit():
+            return int(token)
+        data = await self.get(
+            "/api/users/",
+            api_key,
+            params={"username__iexact": token, "fields": "id,username", "page_size": 1},
+        )
+        results = data.get("results", []) if isinstance(data, dict) else data
+        if not results:
+            raise ValueError(f"User not found: {token!r}.")
+        return results[0]["id"]
+
+    async def find_documents(
+        self,
+        api_key: Optional[str] = None,
+        tags: Optional[list[str]] = None,
+        tag_match: str = "all",
+        exclude_tags: Optional[list[str]] = None,
+        correspondent: Optional[str] = None,
+        document_type: Optional[str] = None,
+        storage_path: Optional[str] = None,
+        owner: Optional[str] = None,
+        title: Optional[str] = None,
+        filename: Optional[str] = None,
+        created_after: Optional[str] = None,
+        created_before: Optional[str] = None,
+        page: int = 1,
+        page_size: int = 500,
+        include_all_fields: bool = False,
+    ) -> Any:
+        params: dict[str, Any] = {"page": page, "page_size": page_size}
+        if tags:
+            tag_ids = await self._resolve_tag_ids(tags, api_key)
+            key = "tags__id__in" if tag_match == "any" else "tags__id__all"
+            params[key] = ",".join(str(tag_id) for tag_id in tag_ids)
+        if exclude_tags:
+            excluded_ids = await self._resolve_tag_ids(exclude_tags, api_key)
+            params["tags__id__none"] = ",".join(str(tag_id) for tag_id in excluded_ids)
+        for field, value in (
+            ("correspondent", correspondent),
+            ("document_type", document_type),
+            ("storage_path", storage_path),
+        ):
+            if not value:
+                continue
+            token = str(value).strip()
+            if token.isdigit():
+                params[f"{field}__id"] = token
+            else:
+                params[f"{field}__name__icontains"] = token
+        if owner:
+            params["owner__id"] = await self._resolve_user_id(owner, api_key)
+        if title:
+            params["title__icontains"] = title
+        if filename:
+            params["original_filename__icontains"] = filename
+        if created_after:
+            params["created__date__gte"] = created_after
+        if created_before:
+            params["created__date__lte"] = created_before
+        if not include_all_fields:
+            params["fields"] = COMMON_FIELDS["Documents"]
+        data = await self.get("/api/documents/", api_key, params=params)
+        return self._process(data, "document", include_all_fields, self.public_url)
+
     async def get_document(self, document_id: int, api_key: Optional[str] = None, include_all_fields: bool = False) -> Any:
         params: dict[str, Any] = {}
         if not include_all_fields:
@@ -206,11 +293,11 @@ class PaperlessClient:
         data = await self.patch(f"/api/documents/{document_id}/", api_key, json=payload)
         return self._process(data, "document", include_all_fields, self.public_url)
 
-    async def upload_document(self, title: str, content: str, api_key: Optional[str] = None, include_all_fields: bool = False, timeout: int = 60) -> Any:
+    async def upload_document(self, title: str, content: str, api_key: Optional[str] = None, http_timeout: int = 60) -> Any:
         filename = re.sub(r"[^\w.\-]+", "_", title).rstrip("._") + ".txt"
         url = f"{self.base_url}/api/documents/post_document/"
         headers = {"Authorization": f"Token {api_key}"} if api_key else {}
-        async with httpx.AsyncClient(timeout=float(timeout)) as client:
+        async with httpx.AsyncClient(timeout=float(http_timeout)) as client:
             response = await client.post(
                 url,
                 headers=headers,
@@ -255,11 +342,11 @@ class PaperlessClient:
             name = (name or "document") + ".pdf"
         return name
 
-    async def upload_document_from_url(self, url: str, api_key: Optional[str] = None, include_all_fields: bool = False, timeout: int = 60) -> Any:
+    async def upload_document_from_url(self, url: str, api_key: Optional[str] = None, http_timeout: int = 60) -> Any:
         if not re.match(r"^https?://", url, re.IGNORECASE):
             raise ValueError(f"URL must use http or https scheme: {url}")
         headers = {"Authorization": f"Token {api_key}"} if api_key else {}
-        async with httpx.AsyncClient(timeout=float(timeout), follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=float(http_timeout), follow_redirects=True) as client:
             download = await client.get(url)
             download.raise_for_status()
             self._validate_pdf(download, url)
